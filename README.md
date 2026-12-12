@@ -2,7 +2,7 @@
 
 A finger pulse oximeter built from scratch on an STM32L476RG. It measures heart rate (BPM) and blood oxygen saturation (SpO2) with a MAX30102 optical sensor and shows the results on a 0.96" OLED.
 
-> **Status:** 🚧 Work in progress. Board bring-up is done: firmware upload, UART logging, and the SSD1306 OLED over I2C at 400 kHz (checked with a logic analyzer). Next: MAX30102 sensor bring-up.
+> **Status:** 🚧 Work in progress. Board bring-up is done (firmware upload, UART logging, SSD1306 OLED over I2C at 400 kHz, checked with a logic analyzer). The first MAX30102 module is soldered and power-tested. Next: pull-up modification and first sensor reads.
 
 The idea comes from my **TÜBİTAK 2209-A** undergraduate research proposal *"OLED Display Pulse Oximeter Design"* (2023). That project was never built as hardware; this is an independent, personal build of the design and is not an official TÜBİTAK deliverable.
 
@@ -67,6 +67,24 @@ MAX30102 ──I2C──► STM32L476 ──► filter ──► peak detection 
    R is converted to SpO2 with an empirical curve.
 5. **Output:** Values are shown on the OLED a few times per second and streamed over UART.
 
+## Build log
+
+### 2026-12-12 — First bring-up and first soldering
+
+<table>
+<tr>
+<td align="center"><img src="docs/images/max30102-before.jpg" width="230"><br><sub>MAX30102 module before soldering</sub></td>
+<td align="center"><img src="docs/images/max30102-first-solder.jpg" width="230"><br><sub>My first solder joints, all tests passed</sub></td>
+<td align="center"><img src="docs/images/bench-setup.jpg" width="230"><br><sub>Bench: Nucleo, OLED, MAX30102, logic analyzer</sub></td>
+</tr>
+</table>
+
+- Flashed the board, got UART output, and brought up the SSD1306 OLED at `0x3C` (I2C scanner, then text and a live counter).
+- Checked the I2C bus with a logic analyzer: decoded `Start → AW 0x3C → ACK`, measured SCL at **~390 kHz**, one full screen update takes **~23 ms**.
+- Soldered the header onto the MAX30102 module (first time soldering). Found two cold joints by measurement and fixed them.
+- Measured **1.8 V** on SDA/SCL with the module powered: confirms the on-board pull-ups go to the sensor's 1.8 V rail.
+- Found a regulated **5.0 V** LED supply on the module: it stays at 5.0 V whether the input is 4.7 V or 3.3 V, so the board has its own step-up converter.
+
 ## Results
 
 <!-- TODO: Fill in after validation -->
@@ -86,9 +104,19 @@ Mean BPM error: _TBD_ · Mean SpO2 error: _TBD_
 <!-- Keep adding entries: symptom → cause → fix -->
 
 **MAX30102 module I2C pull-ups tied to 1.8 V**
-- *Symptom:* (expected) unreliable or no I2C communication with the sensor.
-- *Cause:* Many low-cost MAX30102 breakouts pull SDA/SCL/INT up to the sensor's 1.8 V rail. That level is marginal for a 3.3 V MCU, and sharing the bus with the OLED's 3.3 V pull-ups back-feeds the 1.8 V rail.
-- *Fix:* Moved the pull-ups to 3.3 V (selector pads / replaced resistors). The sensor's I2C pins tolerate up to 6 V.
+- *Symptom:* Measured 1.8 V on SDA and SCL with only VIN and GND connected.
+- *Cause:* The breakout pulls SDA/SCL/INT up to the sensor's 1.8 V rail with three 4.7 kΩ resistors (marked `472`). That level is marginal for a 3.3 V MCU, and sharing the bus with the OLED's 3.3 V pull-ups would back-feed the 1.8 V rail.
+- *Fix (in progress):* Remove the three resistors (the board has no voltage selector pads), add 4.7 kΩ pull-ups to 3.3 V on SDA/SCL, and use the MCU's internal pull-up on INT. The sensor's I2C pins tolerate up to 6 V.
+
+**Cold solder joints on the sensor header**
+- *Symptom:* 4.7 V on the VIN header pin, but 0 V everywhere on the module.
+- *Cause:* Solder had wetted the pin but not the pad, so the pin was not connected to the board. Later, reheating a neighbouring pin broke the VIN joint again.
+- *Fix:* Located each bad joint with continuity tests to the decoupling capacitors and resistance checks through the pull-ups (4.7 kΩ expected), then re-soldered with flux and by heating the pad, not just the pin. Lesson: re-test every pin after any rework.
+
+**"Impossible" 5.0 V on the module**
+- *Symptom:* One capacitor read 5.01 V while the module's input was only 4.7 V.
+- *Cause:* An on-board regulated step-up converter that supplies the LEDs.
+- *Fix:* None needed. Confirmed by powering the module from 3.3 V: that rail stayed at 5.0 V. The datasheet allows 3.1–5.0 V for the LED supply.
 
 ## Tools
 

@@ -126,11 +126,11 @@ int main(void)
 
   ssd1306_Fill(Black);
   ssd1306_SetCursor(2, 0);
-  ssd1306_WriteString("Merhaba", Font_11x18, White);
+  ssd1306_WriteString("Kardesim", Font_11x18, White);
   ssd1306_SetCursor(2, 24);
-  ssd1306_WriteString("Edis", Font_11x18, White);
+  ssd1306_WriteString("Ibrahim", Font_11x18, White);
   ssd1306_SetCursor(2, 50);
-  ssd1306_WriteString("Pulsemetre v0.1", Font_7x10, White);
+  ssd1306_WriteString("<3", Font_7x10, White);
 
   ssd1306_UpdateScreen();
   uint32_t sayac = 0;
@@ -156,7 +156,7 @@ int main(void)
 	  ssd1306_SetCursor(2, 0);
 	  ssd1306_WriteString("Pulsemetre v0.1", Font_7x10, White);
 
-	  n = snprintf(msg, sizeof(msg), "%lu", sayac);
+	   n = snprintf(msg, sizeof(msg), "%lu", sayac);
 	  ssd1306_SetCursor(2, 24);
 	  ssd1306_WriteString(msg, Font_16x26, White);
 
