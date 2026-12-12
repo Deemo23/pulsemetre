@@ -1,0 +1,6 @@
+# Derleme çıktıları: CubeIDE her Build'de yeniden üretir
+Debug/
+Release/
+
+# Bilgisayara özel hata ayıklama ayarları
+*.launch
