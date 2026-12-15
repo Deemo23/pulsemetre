@@ -111,7 +111,12 @@ HAL_I2C_Mem_Read(&hi2c1, 0x57 << 1, 0xFF, I2C_MEMADD_SIZE_8BIT, &part_id, 1, 100
 
 ### 2026-12-15 — First PPG signal
 
-<img src="docs/images/raw-ppg.png" width="620"><br><sub>8 s of raw, unfiltered PPG from my fingertip (red and IR channels)</sub>
+<table>
+<tr>
+<td align="center"><img src="docs/images/live-ppg.gif" width="200"><br><sub>Live: finger on the sensor, pulse wave in SerialPlot</sub></td>
+<td align="center"><img src="docs/images/raw-ppg.png" width="480"><br><sub>8 s of raw, unfiltered PPG from my fingertip (red and IR)</sub></td>
+</tr>
+</table>
 
 - Configured the sensor by writing its registers and verified every value by reading it back: `0x09 = 0x03` (SpO2 mode), `0x0A = 0x27` (4096 nA range, 100 Hz, 18-bit), `0x0C/0x0D = 0x24` (LED current ≈ 7.2 mA). The FIFO write pointer advanced by exactly 10 samples in 100 ms, confirming 100 Hz sampling.
 - Read the FIFO (6 bytes per sample, two 18-bit values assembled from 3 bytes each) and streamed `red,ir` lines over UART to SerialPlot.
