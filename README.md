@@ -2,7 +2,7 @@
 
 A finger pulse oximeter built from scratch on an STM32L476RG. It measures heart rate (BPM) and blood oxygen saturation (SpO2) with a MAX30102 optical sensor and shows the results on a 0.96" OLED.
 
-> **Status:** 🚧 Work in progress. Board bring-up is done (firmware upload, UART logging, SSD1306 OLED over I2C at 400 kHz, checked with a logic analyzer). The first MAX30102 module is soldered and power-tested. Next: pull-up modification and first sensor reads.
+> **Status:** 🚧 Work in progress. Board bring-up is done (firmware upload, UART logging, SSD1306 OLED over I2C at 400 kHz, checked with a logic analyzer). The MAX30102 pull-up modification is done and the sensor answers over I2C (Part ID `0x15`). Next: reading raw red/IR samples.
 
 The idea comes from my **TÜBİTAK 2209-A** undergraduate research proposal *"OLED Display Pulse Oximeter Design"* (2023). That project was never built as hardware; this is an independent, personal build of the design and is not an official TÜBİTAK deliverable.
 
@@ -85,6 +85,30 @@ MAX30102 ──I2C──► STM32L476 ──► filter ──► peak detection 
 - Measured **1.8 V** on SDA/SCL with the module powered: confirms the on-board pull-ups go to the sensor's 1.8 V rail.
 - Found a regulated **5.0 V** LED supply on the module: it stays at 5.0 V whether the input is 4.7 V or 3.3 V, so the board has its own step-up converter.
 
+### 2026-12-15 — Pull-up fix and first sensor response
+
+<table>
+<tr>
+<td align="center"><img src="docs/images/max30102-pullups-before.jpg" width="230"><br><sub>Before: the three <code>472</code> pull-ups to 1.8 V (circled)</sub></td>
+<td align="center"><img src="docs/images/max30102-pullups-removed.jpg" width="185"><br><sub>After: empty pads, no solder bridges</sub></td>
+</tr>
+</table>
+
+- Removed the module's three `472` pull-ups (SDA, SCL, INT) in the university lab.
+- Checked the module with a multimeter before connecting it to anything:
+  - No shorts between VIN, GND, SDA, SCL and INT.
+  - SDA/SCL/INT to the 1.8 V rail: **open** (was 4.7 kΩ).
+  - Power rails unchanged at **4.7 / 1.8 / 5.0 V**, so the heat did not damage the regulators.
+  - With power applied, SDA and SCL dropped from **1.8 V to 0 V**: no pull-up left on the module.
+- Added 4.7 kΩ pull-ups from SDA and SCL to 3.3 V on the breadboard. The idle bus now sits at **3.3 V**.
+- The I2C scanner finds both devices, `0x3C` (OLED) and `0x57` (MAX30102). Reading register `0xFF` returns Part ID **`0x15`**, which confirms the chip is a MAX30102 (a MAX30100 would return `0x11`).
+
+```c
+HAL_I2C_Mem_Read(&hi2c1, 0x57 << 1, 0xFF, I2C_MEMADD_SIZE_8BIT, &part_id, 1, 100);
+```
+
+<img src="docs/images/part-id-0x15.png" width="460"><br><sub>UART output: both devices found, Part ID 0x15</sub>
+
 ## Results
 
 <!-- TODO: Fill in after validation -->
@@ -106,7 +130,8 @@ Mean BPM error: _TBD_ · Mean SpO2 error: _TBD_
 **MAX30102 module I2C pull-ups tied to 1.8 V**
 - *Symptom:* Measured 1.8 V on SDA and SCL with only VIN and GND connected.
 - *Cause:* The breakout pulls SDA/SCL/INT up to the sensor's 1.8 V rail with three 4.7 kΩ resistors (marked `472`). That level is marginal for a 3.3 V MCU, and sharing the bus with the OLED's 3.3 V pull-ups would back-feed the 1.8 V rail.
-- *Fix (in progress):* Remove the three resistors (the board has no voltage selector pads), add 4.7 kΩ pull-ups to 3.3 V on SDA/SCL, and use the MCU's internal pull-up on INT. The sensor's I2C pins tolerate up to 6 V.
+- *Fix:* Removed the three resistors (the board has no voltage selector pads) and added 4.7 kΩ pull-ups to 3.3 V on SDA/SCL. INT will use the MCU's internal pull-up. The sensor's I2C pins tolerate up to 6 V.
+- *Result:* The idle bus sits at 3.3 V and the sensor returns Part ID `0x15` (see build log, 2026-12-15).
 
 **Cold solder joints on the sensor header**
 - *Symptom:* 4.7 V on the VIN header pin, but 0 V everywhere on the module.
@@ -117,6 +142,11 @@ Mean BPM error: _TBD_ · Mean SpO2 error: _TBD_
 - *Symptom:* One capacitor read 5.01 V while the module's input was only 4.7 V.
 - *Cause:* An on-board regulated step-up converter that supplies the LEDs.
 - *Fix:* None needed. Confirmed by powering the module from 3.3 V: that rail stayed at 5.0 V. The datasheet allows 3.1–5.0 V for the LED supply.
+
+**Negative and changing resistance readings**
+- *Symptom:* Measuring SDA to 3.3 V on the unpowered board gave −3.83 kΩ, then 10.5 kΩ, instead of a value at or below 4.7 kΩ.
+- *Cause:* The logic analyzer was still plugged into USB. Its powered input circuitry was part of the measured path, and an ohmmeter only works on a circuit with no voltage in it.
+- *Fix:* Unplugged both the board and the analyzer. The reading settled at a steady 3.42 kΩ: the 4.7 kΩ pull-up in parallel with ~12.6 kΩ of other paths through the unpowered circuit. Rule: unplug every USB cable before measuring resistance.
 
 ## Tools
 

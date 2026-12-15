@@ -120,6 +120,13 @@ int main(void)
   n = snprintf(msg, sizeof(msg), "Tarama bitti, %d cihaz\r\n", bulunan);
   HAL_UART_Transmit(&huart2, (uint8_t*)msg, n, 100);
 
+  // --- Adım 18: MAX30102 Part ID ---
+  uint8_t part_id = 0;
+  HAL_StatusTypeDef durum = HAL_I2C_Mem_Read(&hi2c1, 0x57 << 1, 0xFF,
+                               I2C_MEMADD_SIZE_8BIT, &part_id, 1, 100);
+  n = snprintf(msg, sizeof(msg), "Part ID: 0x%02X (durum %d)\r\n", part_id, durum);
+  HAL_UART_Transmit(&huart2, (uint8_t*)msg, n, 100);
+
   	  //////////////////////////////////////////////////
 
   ssd1306_Init();
