@@ -2,7 +2,7 @@
 
 A finger pulse oximeter built from scratch on an STM32L476RG. It measures heart rate (BPM) and blood oxygen saturation (SpO2) with a MAX30102 optical sensor and shows the results on a 0.96" OLED.
 
-> **Status:** 🚧 Work in progress. Board bring-up is done (firmware upload, UART logging, SSD1306 OLED over I2C at 400 kHz, checked with a logic analyzer). The MAX30102 pull-up modification is done and the sensor answers over I2C (Part ID `0x15`). Next: reading raw red/IR samples.
+> **Status:** 🚧 Work in progress. Board bring-up is done (firmware upload, UART logging, SSD1306 OLED over I2C at 400 kHz, checked with a logic analyzer). The MAX30102 is configured over I2C and streams raw red/IR PPG at 100 Hz; the pulse wave matches a manual pulse count. Next: band-pass filter design in MATLAB on my own recordings.
 
 The idea comes from my **TÜBİTAK 2209-A** undergraduate research proposal *"OLED Display Pulse Oximeter Design"* (2023). That project was never built as hardware; this is an independent, personal build of the design and is not an official TÜBİTAK deliverable.
 
@@ -16,7 +16,7 @@ The idea comes from my **TÜBİTAK 2209-A** undergraduate research proposal *"OL
 - [ ] SpO2 estimation from red/IR absorption ratio
 - [ ] Live display on SSD1306 OLED
 - [ ] Interrupt-driven sensor reading (no polling)
-- [ ] Raw signal streaming over UART for plotting
+- [x] Raw signal streaming over UART for plotting
 - [ ] Validation against a commercial pulse oximeter
 
 ## Hardware
@@ -47,7 +47,7 @@ The idea comes from my **TÜBİTAK 2209-A** undergraduate research proposal *"OL
 | MAX30102 | 0x57 |
 | SSD1306 | 0x3C |
 
-I2C runs in Fast Mode (400 kHz).
+I2C runs in Standard Mode (100 kHz). It started at 400 kHz, but on a breadboard the bus was out of spec at that speed (see *Problems I ran into*).
 
 ## How it works
 
@@ -109,6 +109,15 @@ HAL_I2C_Mem_Read(&hi2c1, 0x57 << 1, 0xFF, I2C_MEMADD_SIZE_8BIT, &part_id, 1, 100
 
 <img src="docs/images/part-id-0x15.png" width="460"><br><sub>UART output: both devices found, Part ID 0x15</sub>
 
+### 2026-12-15 — First PPG signal
+
+<img src="docs/images/raw-ppg.png" width="620"><br><sub>8 s of raw, unfiltered PPG from my fingertip (red and IR channels)</sub>
+
+- Configured the sensor by writing its registers and verified every value by reading it back: `0x09 = 0x03` (SpO2 mode), `0x0A = 0x27` (4096 nA range, 100 Hz, 18-bit), `0x0C/0x0D = 0x24` (LED current ≈ 7.2 mA). The FIFO write pointer advanced by exactly 10 samples in 100 ms, confirming 100 Hz sampling.
+- Read the FIFO (6 bytes per sample, two 18-bit values assembled from 3 bytes each) and streamed `red,ir` lines over UART to SerialPlot.
+- Signal levels: DC ≈ 130,000 counts (about 50 % of full scale, no saturation), pulsatile AC ≈ 1 % of DC.
+- **Validation:** manual pulse count at the wrist was 92 BPM; beat spacing in the plot was ≈ 65 samples → 60 × 100 / 65 ≈ 92 BPM. An 89 s recording averages ≈ 86 BPM.
+
 ## Results
 
 <!-- TODO: Fill in after validation -->
@@ -147,6 +156,21 @@ Mean BPM error: _TBD_ · Mean SpO2 error: _TBD_
 - *Symptom:* Measuring SDA to 3.3 V on the unpowered board gave −3.83 kΩ, then 10.5 kΩ, instead of a value at or below 4.7 kΩ.
 - *Cause:* The logic analyzer was still plugged into USB. Its powered input circuitry was part of the measured path, and an ohmmeter only works on a circuit with no voltage in it.
 - *Fix:* Unplugged both the board and the analyzer. The reading settled at a steady 3.42 kΩ: the 4.7 kΩ pull-up in parallel with ~12.6 kΩ of other paths through the unpowered circuit. Rule: unplug every USB cable before measuring resistance.
+
+**Data stream stops for good: a full FIFO looks empty**
+- *Symptom:* Samples streamed normally, then stopped permanently until reset.
+- *Cause:* The FIFO has 32 slots. When it fills up, the write pointer wraps around onto the read pointer, so `WR == RD`, exactly like an empty FIFO. A short I2C stall (more than 0.32 s) was enough to fill it, after which the code read “0 samples” forever.
+- *Fix:* Also read the overflow counter (`0x05`). If the pointers are equal but samples have been lost, the FIFO is full: read all 32 samples.
+
+**I2C bus lock-up: SDA stuck low**
+- *Symptom:* Every read failed with `HAL_ERROR`; a reset of the MCU did not help. Measured SDA = 0 V, SCL = 3.3 V.
+- *Cause:* A glitch interrupted a read while the sensor was sending a `0` bit. The sensor kept SDA low, waiting for clock pulses that never came. An MCU reset does not reset the sensor, which stays powered.
+- *Fix:* A recovery routine: release the I2C peripheral, toggle SCL as a GPIO up to 9 times until SDA is released, generate a STOP, then re-initialise I2C. The code now detects the lock-up, recovers and continues without losing samples (the FIFO buffers 0.32 s).
+
+**Corrupted samples: values from 32 samples earlier**
+- *Symptom:* In recorded data, the same value repeated several times, equal to the sample exactly 32 positions earlier.
+- *Cause:* The code was reading an empty FIFO, which returns stale data from old slots. Two reasons: only the last of three pointer reads was checked for errors, and some reads “succeeded” with wrong bytes. With 2.35 kΩ pull-ups and roughly 150–200 pF of breadboard, jumper and probe capacitance, the rise time is about 0.85 × R × C ≈ 300–400 ns, at or above the 300 ns limit for 400 kHz I2C.
+- *Fix:* A sticky error flag covering every read, discarding failed FIFO reads, and lowering I2C to 100 kHz (rise-time limit 1000 ns; still ~15× more bandwidth than the 600 B/s needed). Corrupted events dropped from 5.6 to 0.7 per minute. Next step: interrupt-driven reads instead of constant polling, which cuts I2C traffic by orders of magnitude.
 
 ## Tools
 

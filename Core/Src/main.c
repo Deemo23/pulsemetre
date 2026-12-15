@@ -36,6 +36,8 @@
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
 
+#define MAX_ADR  (0x57 << 1)
+
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -65,6 +67,69 @@ static void MX_USART2_UART_Init(void);
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
+
+static HAL_StatusTypeDef max_yaz(uint8_t reg, uint8_t deger)
+{
+  return HAL_I2C_Mem_Write(&hi2c1, MAX_ADR, reg, I2C_MEMADD_SIZE_8BIT, &deger, 1, 100);
+}
+
+static uint8_t i2c_hata = 0;   // bu turda herhangi bir okuma başarısız oldu mu?
+
+static uint8_t max_oku(uint8_t reg)
+{
+  uint8_t deger = 0;
+  if (HAL_I2C_Mem_Read(&hi2c1, MAX_ADR, reg, I2C_MEMADD_SIZE_8BIT, &deger, 1, 100) != HAL_OK)
+    i2c_hata = 1;               // bir kez 1 olursa, biz sıfırlayana kadar 1 kalır
+  return deger;
+}
+
+static void max_baslat(void)
+{
+  max_yaz(0x09, 0x40);   // reset düğmesi (bit 6)
+  HAL_Delay(10);         // resetin bitmesini bekle
+  max_yaz(0x08, 0x1F);   // FIFO: ortalama yok, baştan yazma açık
+  max_yaz(0x0A, 0x27);   // 4096 nA | 100 Hz | 411 us (18 bit)
+  max_yaz(0x0C, 0x24);   // kırmızı LED ~7,2 mA
+  max_yaz(0x0D, 0x24);   // IR LED ~7,2 mA
+  max_yaz(0x04, 0x00);   // FIFO yazma işaretçisi
+  max_yaz(0x05, 0x00);   // taşma sayacı
+  max_yaz(0x06, 0x00);   // FIFO okuma işaretçisi
+  max_yaz(0x09, 0x03);   // MODE = 011: SpO2, ölçüm başlar
+}
+
+static void i2c_kurtar(void)
+{
+  HAL_I2C_DeInit(&hi2c1);                    // I2C birimini kapat
+
+  __HAL_RCC_GPIOB_CLK_ENABLE();
+  GPIO_InitTypeDef g = {0};
+  g.Pin   = GPIO_PIN_8 | GPIO_PIN_9;         // PB8 = SCL, PB9 = SDA
+  g.Mode  = GPIO_MODE_OUTPUT_OD;             // açık-drenaj: sadece aşağı çeker
+  g.Pull  = GPIO_NOPULL;
+  g.Speed = GPIO_SPEED_FREQ_LOW;
+  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_8 | GPIO_PIN_9, GPIO_PIN_SET);
+  HAL_GPIO_Init(GPIOB, &g);
+
+  for (int i = 0; i < 9; i++)                // en fazla 9 saat darbesi
+  {
+    if (HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_9) == GPIO_PIN_SET) break;  // SDA bırakıldı
+    HAL_GPIO_WritePin(GPIOB, GPIO_PIN_8, GPIO_PIN_RESET);   // SCL aşağı
+    HAL_Delay(1);
+    HAL_GPIO_WritePin(GPIOB, GPIO_PIN_8, GPIO_PIN_SET);     // SCL yukarı
+    HAL_Delay(1);
+  }
+
+  // STOP: SCL yukarıdayken SDA aşağıdan yukarıya
+  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_8, GPIO_PIN_RESET);
+  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_9, GPIO_PIN_RESET);
+  HAL_Delay(1);
+  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_8, GPIO_PIN_SET);
+  HAL_Delay(1);
+  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_9, GPIO_PIN_SET);
+  HAL_Delay(1);
+
+  MX_I2C1_Init();                            // I2C birimini yeniden kur
+}
 
 /* USER CODE END 0 */
 
@@ -127,20 +192,36 @@ int main(void)
   n = snprintf(msg, sizeof(msg), "Part ID: 0x%02X (durum %d)\r\n", part_id, durum);
   HAL_UART_Transmit(&huart2, (uint8_t*)msg, n, 100);
 
+  // --- Adım 19, 1. parça: sensörü ayarla ve doğrula ---
+  max_baslat();
+
+  uint8_t regs[] = {0x08, 0x09, 0x0A, 0x0C, 0x0D};
+  for (int i = 0; i < 5; i++)
+  {
+    n = snprintf(msg, sizeof(msg), "Reg 0x%02X = 0x%02X\r\n", regs[i], max_oku(regs[i]));
+    HAL_UART_Transmit(&huart2, (uint8_t*)msg, n, 100);
+  }
+
+  uint8_t wr1 = max_oku(0x04);
+  HAL_Delay(100);
+  uint8_t wr2 = max_oku(0x04);
+  n = snprintf(msg, sizeof(msg), "FIFO WR: %d -> %d\r\n", wr1, wr2);
+  HAL_UART_Transmit(&huart2, (uint8_t*)msg, n, 100);
+
   	  //////////////////////////////////////////////////
 
   ssd1306_Init();
 
   ssd1306_Fill(Black);
   ssd1306_SetCursor(2, 0);
-  ssd1306_WriteString("Kardesim", Font_11x18, White);
+  ssd1306_WriteString("OLED", Font_11x18, White);
   ssd1306_SetCursor(2, 24);
-  ssd1306_WriteString("Ibrahim", Font_11x18, White);
+  ssd1306_WriteString("Pulsemetre", Font_11x18, White);
   ssd1306_SetCursor(2, 50);
   ssd1306_WriteString("<3", Font_7x10, White);
 
   ssd1306_UpdateScreen();
-  uint32_t sayac = 0;
+  //uint32_t sayac = 0;
 
   /* USER CODE END 2 */
 
@@ -154,21 +235,57 @@ int main(void)
   /* USER CODE BEGIN WHILE */
   while (1)
   {
-	  BSP_LED_Toggle(LED_GREEN);
-	  HAL_Delay(1000);
+	  //BSP_LED_Toggle(LED_GREEN);
+	  //HAL_Delay(1000);
 
-	  sayac++;
+	  // sayac++;
 
-	  ssd1306_Fill(Black);
-	  ssd1306_SetCursor(2, 0);
-	  ssd1306_WriteString("Pulsemetre v0.1", Font_7x10, White);
+	  // ssd1306_Fill(Black);
+	  // ssd1306_SetCursor(2, 0);
+	  // ssd1306_WriteString("Pulsemetre v0.1", Font_7x10, White);
 
-	   n = snprintf(msg, sizeof(msg), "%lu", sayac);
-	  ssd1306_SetCursor(2, 24);
-	  ssd1306_WriteString(msg, Font_16x26, White);
+	  //   n = snprintf(msg, sizeof(msg), "%lu", sayac);
+	  // ssd1306_SetCursor(2, 24);
+	  // ssd1306_WriteString(msg, Font_16x26, White);
 
-	  ssd1306_UpdateScreen();
+	  // ssd1306_UpdateScreen();
 	//    HAL_UART_Transmit(&huart2, (uint8_t *)"merhaba\r\n", 9, 100);
+
+	    // --- Adım 19, 2. parça: FIFO'yu oku, UART'tan gönder ---
+	    i2c_hata = 0;                            // yeni tur: bayrağı sıfırla
+	    uint8_t wr  = max_oku(0x04);
+	    uint8_t ovf = max_oku(0x05);
+	    uint8_t rd  = max_oku(0x06);
+
+	    if (i2c_hata)                            // üçünden herhangi biri başarısızsa
+	    {
+	      HAL_UART_Transmit(&huart2, (uint8_t*)"I2C HATA\r\n", 10, 100);
+	      i2c_kurtar();
+	      continue;
+	    }
+
+	    uint8_t adet = (wr - rd) & 0x1F;         // bekleyen örnek sayısı
+	    if (adet == 0 && ovf != 0)               // kuyruk tamamen dolmuş
+	    {
+	      n = snprintf(msg, sizeof(msg), "TASMA %d\r\n", ovf);
+	      HAL_UART_Transmit(&huart2, (uint8_t*)msg, n, 100);
+	      adet = 32;                             // 32 örneğin hepsini oku
+	    }
+
+
+	    for (uint8_t k = 0; k < adet; k++)
+	    {
+	      uint8_t b[6];                          // 3 bayt kırmızı + 3 bayt IR
+	      if (HAL_I2C_Mem_Read(&hi2c1, MAX_ADR, 0x07, I2C_MEMADD_SIZE_8BIT, b, 6, 100) != HAL_OK)
+	        break;                               // okunamadıysa bozuk veri gönderme
+
+	      uint32_t kirmizi = (((uint32_t)b[0] << 16) | ((uint32_t)b[1] << 8) | b[2]) & 0x3FFFF;
+	      uint32_t ir      = (((uint32_t)b[3] << 16) | ((uint32_t)b[4] << 8) | b[5]) & 0x3FFFF;
+
+	      n = snprintf(msg, sizeof(msg), "%lu,%lu\r\n", kirmizi, ir);
+	      HAL_UART_Transmit(&huart2, (uint8_t*)msg, n, 100);
+	    }
+
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
@@ -241,7 +358,7 @@ static void MX_I2C1_Init(void)
 
   /* USER CODE END I2C1_Init 1 */
   hi2c1.Instance = I2C1;
-  hi2c1.Init.Timing = 0x00F12981;
+  hi2c1.Init.Timing = 0x10D19CE4;
   hi2c1.Init.OwnAddress1 = 0;
   hi2c1.Init.AddressingMode = I2C_ADDRESSINGMODE_7BIT;
   hi2c1.Init.DualAddressMode = I2C_DUALADDRESS_DISABLE;
