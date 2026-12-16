@@ -2,9 +2,18 @@
 
 A finger pulse oximeter built from scratch on an STM32L476RG. It measures heart rate (BPM) and blood oxygen saturation (SpO2) with a MAX30102 optical sensor and shows the results on a 0.96" OLED.
 
-> **Status:** 🚧 Work in progress. Board bring-up is done (firmware upload, UART logging, SSD1306 OLED over I2C at 400 kHz, checked with a logic analyzer). The MAX30102 is configured over I2C and streams raw red/IR PPG at 100 Hz; the pulse wave matches a manual pulse count. Next: band-pass filter design in MATLAB on my own recordings.
+> **Status:** 🚧 Work in progress. Board bring-up is done (firmware upload, UART logging, SSD1306 OLED over I2C, checked with a logic analyzer). The MAX30102 streams raw red/IR PPG at 100 Hz, and the heart-rate algorithm (band-pass filter + peak detection) works in MATLAB on my own recording: **88 BPM**. Next: interrupt-driven sensor reads, then the same algorithm on the STM32 with BPM on the OLED.
 
 The idea comes from my **TÜBİTAK 2209-A** undergraduate research proposal *"OLED Display Pulse Oximeter Design"* (2023). That project was never built as hardware; this is an independent, personal build of the design and is not an official TÜBİTAK deliverable.
+
+## How this project is being built
+
+I'm a 3rd-year EE student learning embedded systems from scratch with this project. I use Claude (Anthropic's AI assistant) as a tutor and pair programmer.
+
+- **Claude:** wrote most of the firmware, the MATLAB analysis script and this README, explained each concept (I2C, registers, FIFO, digital filters), and helped analyse the recorded data.
+- **Me:** all hardware work (soldering, desoldering SMD resistors, wiring), every measurement and test, the recordings, running the analysis, and bench debugging with a multimeter and logic analyzer. Every number in the build log comes from my own measurements and recordings.
+
+My goal is to understand every part well enough to explain it.
 
 <!-- TODO: Add a photo or GIF of the working device here -->
 
@@ -17,6 +26,7 @@ The idea comes from my **TÜBİTAK 2209-A** undergraduate research proposal *"OL
 - [ ] Live display on SSD1306 OLED
 - [ ] Interrupt-driven sensor reading (no polling)
 - [x] Raw signal streaming over UART for plotting
+- [x] Heart-rate algorithm prototyped in MATLAB on my own recording
 - [ ] Validation against a commercial pulse oximeter
 
 ## Hardware
@@ -58,8 +68,8 @@ MAX30102 ──I2C──► STM32L476 ──► filter ──► peak detection 
 ```
 
 1. **Sampling:** The sensor runs in SpO2 mode at 100 Hz. When its FIFO has data, it pulls INT low. The interrupt only sets a flag; the main loop reads the FIFO.
-2. **Filtering:** A 0.5–5 Hz band-pass filter (30–300 BPM) removes baseline drift and high-frequency noise. The filter was first designed and tested in MATLAB on the BIDMC PPG dataset (resampled from 125 Hz to 100 Hz).
-3. **Heart rate:** Peaks are detected in the filtered IR signal. BPM = 60 / (time between peaks).
+2. **Filtering:** The first sample is subtracted so the filter starts from zero, and the signal is inverted because heartbeats are dips in raw PPG. A 2nd-order Butterworth band-pass, 0.5–5 Hz (30–300 BPM), then removes baseline drift and high-frequency noise. It runs as second-order sections (biquads) and only uses past samples, so the same filter can run sample by sample on the MCU. Designed and tested in MATLAB first (see build log, 2026-12-16).
+3. **Heart rate:** Peaks at least 0.33 s apart (≤ 180 BPM) are detected in the filtered IR signal. Each beat-to-beat interval gives a BPM value (60 / interval); the displayed value is the median of the last few beats, so one missed or extra beat does not move it.
 4. **SpO2:** For each channel, AC (pulse amplitude) and DC (baseline) are measured:
 
    R = (AC/DC)<sub>red</sub> / (AC/DC)<sub>IR</sub>
@@ -123,6 +133,40 @@ HAL_I2C_Mem_Read(&hi2c1, 0x57 << 1, 0xFF, I2C_MEMADD_SIZE_8BIT, &part_id, 1, 100
 - Signal levels: DC ≈ 130,000 counts (about 50 % of full scale, no saturation), pulsatile AC ≈ 1 % of DC.
 - **Validation:** manual pulse count at the wrist was 92 BPM; beat spacing in the plot was ≈ 65 samples → 60 × 100 / 65 ≈ 92 BPM. An 89 s recording averages ≈ 86 BPM.
 
+### 2026-12-16 — Heart-rate algorithm in MATLAB
+
+<table>
+<tr>
+<td align="center"><img src="docs/images/matlab-filter-before-after.png" width="400"><br><sub>Before and after the 0.5–5 Hz filter: the drift is gone, regular beats remain</sub></td>
+<td align="center"><img src="docs/images/matlab-filter-response.png" width="400"><br><sub>Filter response: flat over 1–3 Hz, −3 dB at 0.5 and 5 Hz</sub></td>
+</tr>
+<tr>
+<td align="center"><img src="docs/images/matlab-peaks.png" width="400"><br><sub>72 detected beats (x axis: time in s). The large swing at ~9.5 s is finger movement</sub></td>
+<td align="center"><img src="docs/images/matlab-beat-bpm.png" width="400"><br><sub>Beat-by-beat heart rate; dashed line = median (88.2 BPM)</sub></td>
+</tr>
+</table>
+<sub>Plot labels are in Turkish, as produced by my MATLAB script.</sub>
+
+- **Input:** the clean 52.6 s section of my own 89 s recording (IR channel, 100 Hz): [`matlab/ppg_kayit_1512_ver3.csv`](matlab/ppg_kayit_1512_ver3.csv).
+- **Script:** [`matlab/adim10_filtre.m`](matlab/adim10_filtre.m) (MATLAB R2025b, Signal Processing Toolbox; comments in Turkish). Each section can be run on its own.
+
+| Design choice | Why |
+| --- | --- |
+| Butterworth band-pass, 2nd order, 0.5–5 Hz | Keeps 30–300 BPM; the flat passband does not distort the pulse shape |
+| Second-order sections (`zp2sos`) | 0.5 Hz is tiny compared with 100 Hz; a single high-order filter can become numerically unstable in `float` |
+| Causal filtering (`sosfilt`, not `filtfilt`) | `filtfilt` also uses future samples, so it cannot run in real time on the MCU |
+| Subtract the first sample | Otherwise the filter sees a 0 → 130,000 step and rings: start-up swing ~100,000 counts instead of ~500 |
+| Invert the signal | Heartbeats are dips in raw PPG (more blood → less light returns) |
+| Minimum peak distance 0.33 s | Caps the rate at 180 BPM and ignores the second bump of each pulse (dicrotic notch) |
+| Minimum peak prominence 200 | Real beats stand ~1,000 counts above their surroundings; small noise bumps do not |
+| Median of beat-to-beat BPM | One missed or extra beat does not change it (see below) |
+
+- **Result: 72 beats, median 88.2 BPM** (from the mean interval: 85.2 BPM). This agrees with the ~86 BPM estimated from the raw recordings; validation against a commercial pulse oximeter comes later.
+- **What the beat-by-beat plot shows:**
+  - In the first ~15 s, finger movement caused two extra peaks (140 and 167 BPM: one beat counted twice) and several missed beats (51, 47, 43 BPM: one beat skipped, so the interval doubles and the BPM halves).
+  - After that, the rate stays between 80 and 105 BPM and rises and falls in a slow wave, most likely with breathing. This is normal variation, not a filter error.
+- **Why the median:** changing the prominence threshold from 150 to 300 moves the mean between 84 and 90 BPM, while the median stays at 88.2 BPM. The firmware will therefore show the median of the last few beats and reject intervals outside 40–180 BPM.
+
 ## Results
 
 <!-- TODO: Fill in after validation -->
@@ -172,6 +216,11 @@ Mean BPM error: _TBD_ · Mean SpO2 error: _TBD_
 - *Cause:* A glitch interrupted a read while the sensor was sending a `0` bit. The sensor kept SDA low, waiting for clock pulses that never came. An MCU reset does not reset the sensor, which stays powered.
 - *Fix:* A recovery routine: release the I2C peripheral, toggle SCL as a GPIO up to 9 times until SDA is released, generate a STOP, then re-initialise I2C. The code now detects the lock-up, recovers and continues without losing samples (the FIFO buffers 0.32 s).
 
+**Finger movement creates false beats**
+- *Symptom:* In the MATLAB analysis, beat-by-beat heart rate jumped to 167 BPM and dropped to 43 BPM during the first 15 s of a recording that otherwise stayed at 80–105 BPM.
+- *Cause:* A finger movement at ~9.5 s produced a swing several times larger than a heartbeat. The peak detector counted some beats twice (BPM doubles) and missed others (BPM halves).
+- *Fix:* Report the median of recent beat-to-beat values instead of the mean, and reject intervals outside 40–180 BPM. The median stayed at 88.2 BPM; the mean moved by up to 6 BPM depending on the detector threshold.
+
 **Corrupted samples: values from 32 samples earlier**
 - *Symptom:* In recorded data, the same value repeated several times, equal to the sample exactly 32 positions earlier.
 - *Cause:* The code was reading an empty FIFO, which returns stale data from old slots. Two reasons: only the last of three pointer reads was checked for errors, and some reads “succeeded” with wrong bytes. With 2.35 kΩ pull-ups and roughly 150–200 pF of breadboard, jumper and probe capacitance, the rise time is about 0.85 × R × C ≈ 300–400 ns, at or above the 300 ns limit for 400 kHz I2C.
@@ -183,7 +232,7 @@ Mean BPM error: _TBD_ · Mean SpO2 error: _TBD_
 - **Tera Term**: UART debug output
 - **SerialPlot**: live plotting of raw PPG data
 - **PulseView + 24 MHz logic analyzer**: I2C bus inspection
-- **MATLAB**: filter design and algorithm prototyping
+- **MATLAB R2025b + Signal Processing Toolbox**: filter design and algorithm prototyping
 
 ## Repository structure
 
