@@ -96,7 +96,7 @@ static void max_baslat(void)
   max_yaz(0x04, 0x00);   // FIFO yazma işaretçisi
   max_yaz(0x05, 0x00);   // taşma sayacı
   max_yaz(0x06, 0x00);   // FIFO okuma işaretçisi
-  max_yaz(0x02, 0x80);   // kesme: sadece A_FULL (FIFO'da 17 örnek)
+  max_yaz(0x02, 0x40);   // kesme: sadece PPG_RDY (her yeni örnekte)
   max_yaz(0x03, 0x00);   // sıcaklık kesmesi kapalı
   max_yaz(0x09, 0x03);   // MODE = 011: SpO2, ölçüm başlar
   max_oku(0x00);         // bekleyen kesmeleri temizle
@@ -136,6 +136,115 @@ static void i2c_kurtar(void)
 
   MX_I2C1_Init();                            // I2C birimini yeniden kur
 }
+
+
+// --- Adım 21: 0,5–5 Hz bant geçiren filtre (2 biquad) ---
+// Katsayılar: butter(2,[0.5 5]/50) -> zp2sos, fs = 100 Hz
+typedef struct {
+  float b0, b1, b2;   // giriş katsayıları
+  float a1, a2;       // geri besleme katsayıları (a0 = 1)
+  float z1, z2;       // filtrenin hafızası
+} biquad_t;
+
+static biquad_t bant[2] = {
+  { 0.016581931669f, 0.033163863339f, 0.016581931669f, -1.628850768574f, 0.699463477647f, 0.0f, 0.0f },
+  { 1.0f,            -2.0f,            1.0f,            -1.957389039543f, 0.958531685183f, 0.0f, 0.0f },
+};
+
+// Direct Form II Transposed: float ile sayısal olarak sağlam yapı
+static float biquad_isle(biquad_t *f, float x)
+{
+  float y = f->b0 * x + f->z1;
+  f->z1   = f->b1 * x - f->a1 * y + f->z2;
+  f->z2   = f->b2 * x - f->a2 * y;
+  return y;
+}
+
+// --- Adım 21b: tepe bulma + medyan BPM ---
+#define KILIT      33     // iki tepe arası en az 330 ms (en fazla ~180 BPM)
+#define ARALIK_MAX 150    // en fazla 1,5 s (en az 40 BPM)
+#define N_MED      8      // son 8 aralığın medyanı
+
+static float    y_1 = 0.0f, y_2 = 0.0f;  // önceki iki filtreli örnek
+static uint32_t ornek_no = 0;            // kaçıncı örnek (100 Hz)
+static uint32_t son_tepe = 0;            // son tepenin örnek numarası
+static uint8_t  tepe_var = 0;            // en az bir tepe bulundu mu
+static float    tepe_ort = 0.0f;         // son tepelerin ortalama yüksekliği
+static float    esik = 0.0f;             // tepe sayılması için en düşük değer
+static uint16_t aralik[N_MED];           // son aralıklar (örnek sayısı)
+static uint8_t  aralik_say = 0;          // kaç aralık birikti
+static uint8_t  aralik_yer = 0;          // sıradaki aralığın kutusu
+static uint16_t bpm = 0;                 // 0 = henüz hesaplanmadı
+
+// Aralıkları kopyala, küçükten büyüğe sırala, ortadakini döndür
+static uint16_t medyan_bul(void)
+{
+  uint16_t s[N_MED];
+  for (uint8_t i = 0; i < aralik_say; i++) s[i] = aralik[i];
+  for (uint8_t i = 1; i < aralik_say; i++)        // eklemeli sıralama
+  {
+    uint16_t v = s[i];
+    int8_t j = i - 1;
+    while (j >= 0 && s[j] > v) { s[j + 1] = s[j]; j--; }
+    s[j + 1] = v;
+  }
+  if (aralik_say % 2) return s[aralik_say / 2];
+  return (s[aralik_say / 2 - 1] + s[aralik_say / 2]) / 2;
+}
+
+// Her filtreli örnekte bir kez çağrılır
+static void tepe_ara(float y)
+{
+  ornek_no++;
+  // y_1 tepe mi? Öncekinden büyük, sonrakinden küçük değil, eşiğin üstünde
+  if (ornek_no > 200 && y_1 > y_2 && y_1 >= y && y_1 > esik && y_1 > 0.0f)
+  {
+    uint32_t t = ornek_no - 1;                     // tepe bir önceki örnekteydi
+    if (!tepe_var || (t - son_tepe) >= KILIT)
+    {
+      if (tepe_var)
+      {
+        uint32_t a = t - son_tepe;
+        if (a <= ARALIK_MAX)                       // 40 BPM'den yavaşsa sayma
+        {
+          aralik[aralik_yer] = (uint16_t)a;
+          aralik_yer = (aralik_yer + 1) % N_MED;   // halka tampon
+          if (aralik_say < N_MED) aralik_say++;
+          if (aralik_say >= 4) bpm = (uint16_t)(6000 / medyan_bul());
+        }
+      }
+      son_tepe = t;
+      tepe_var = 1;
+      float h = (tepe_ort > 0.0f && y_1 > 2.0f * tepe_ort) ? 2.0f * tepe_ort : y_1;
+      tepe_ort = (tepe_ort == 0.0f) ? h : 0.75f * tepe_ort + 0.25f * h;
+      esik = 0.4f * tepe_ort;
+    }
+  }
+  if (tepe_var && (ornek_no - son_tepe) > ARALIK_MAX) esik *= 0.98f;  // tepe yoksa eşik düşsün
+  y_2 = y_1;
+  y_1 = y;
+}
+
+
+// --- Adım 21c: parmak algılama, sıfırlama, güvenlik ağı ---
+#define PARMAK_ESIK  50000   // IR bunun altındaysa parmak yok (parmakla ~130.000, boşta ~1.200)
+
+// Parmak çekilince filtreyi ve tepe bulucuyu baştan başlat
+static void olcum_sifirla(void)
+{
+  for (uint8_t i = 0; i < 2; i++) { bant[i].z1 = 0.0f; bant[i].z2 = 0.0f; }
+  y_1 = 0.0f;  y_2 = 0.0f;
+  ornek_no = 0;  son_tepe = 0;  tepe_var = 0;
+  tepe_ort = 0.0f;  esik = 0.0f;
+  aralik_say = 0;  aralik_yer = 0;
+  bpm = 0;
+}
+
+// Güvenlik ağı: her FIFO kutusundan en son okunan değer
+static uint32_t eski_k[32], eski_ir[32];
+static uint32_t son_k = 0, son_ir = 0;   // son sağlam örnek
+static uint16_t bozuk_sayac = 0;         // kaç örnek değiştirildi
+
 
 /* USER CODE END 0 */
 
@@ -231,6 +340,13 @@ int main(void)
 
   uint32_t son_okuma = HAL_GetTick();   // son FIFO okumasının zamanı (ms)
 
+
+  float ir_ofs = 0.0f;      // ilk IR değeri: DC'yi kabaca çıkarmak için
+  uint8_t ofs_alindi = 0;
+
+  uint8_t  parmak_sure = 0;   // parmak kaç örnektir sensörde (255'te durur)
+  uint32_t son_ekran = 0;     // son ekran güncellemesinin zamanı (ms)
+
   /* USER CODE END 2 */
 
   /* Initialize leds */
@@ -310,7 +426,41 @@ int main(void)
 	      uint32_t kirmizi = (((uint32_t)b[0] << 16) | ((uint32_t)b[1] << 8) | b[2]) & 0x3FFFF;
 	      uint32_t ir      = (((uint32_t)b[3] << 16) | ((uint32_t)b[4] << 8) | b[5]) & 0x3FFFF;
 
-	      n = snprintf(msg, sizeof(msg), "%lu,%lu\r\n", kirmizi, ir);
+	      // Adım 21c: güvenlik ağı
+	      uint8_t yuva = (rd + k) & 0x1F;               // bu örneğin FIFO kutusu
+	      uint8_t bozuk = (kirmizi == eski_k[yuva] && ir == eski_ir[yuva])
+	                      || kirmizi == 0x3FFFF || ir == 0x3FFFF;
+	      eski_k[yuva]  = kirmizi;
+	      eski_ir[yuva] = ir;
+	      if (bozuk) { kirmizi = son_k; ir = son_ir; bozuk_sayac++; }
+	      son_k  = kirmizi;
+	      son_ir = ir;
+
+	      // Adım 21c: parmak var mı?
+	      if (ir > PARMAK_ESIK)
+	      {
+	        if (parmak_sure < 255) parmak_sure++;
+	      }
+	      else
+	      {
+	        if (parmak_sure > 0) olcum_sifirla();      // parmak az önce çekildi
+	        parmak_sure = 0;
+	        ofs_alindi = 0;
+	      }
+
+	      // Adım 21a/b: parmak 1 s'dir yerindeyse filtrele, tepe ara
+	      float y = 0.0f;
+	      if (parmak_sure >= 100)
+	      {
+	        if (!ofs_alindi) { ir_ofs = (float)ir; ofs_alindi = 1; }
+	        float x = -((float)ir - ir_ofs);           // atım çukuru -> tepe
+	        y = biquad_isle(&bant[1], biquad_isle(&bant[0], x));
+	        tepe_ara(y);
+	      }
+
+	      n = snprintf(msg, sizeof(msg), "%lu,%lu,%ld,%u,%u\r\n",
+	                   kirmizi, ir, (long)y, (unsigned)bpm, (unsigned)bozuk_sayac);
+
 	      HAL_UART_Transmit(&huart2, (uint8_t*)msg, n, 100);
 	    }
 
@@ -319,6 +469,30 @@ int main(void)
 	      HAL_UART_Transmit(&huart2, (uint8_t*)"I2C HATA (FIFO)\r\n", 17, 100);
 	      i2c_kurtar();
 	      max_int_geldi = 1;                     // kalan örnekleri hemen oku
+	    }
+
+	    // --- Adım 21c: ekran, saniyede en fazla 2 kez ---
+	    if (HAL_GetTick() - son_ekran >= 500)
+	    {
+	      son_ekran = HAL_GetTick();
+	      ssd1306_Fill(Black);
+	      ssd1306_SetCursor(0, 0);
+	      ssd1306_WriteString("NABIZ", Font_7x10, White);
+	      ssd1306_SetCursor(0, 22);
+	      if (bpm == 0)
+	      {
+	        ssd1306_WriteString("--", Font_16x26, White);
+	        ssd1306_SetCursor(0, 54);
+	        ssd1306_WriteString(parmak_sure == 0 ? "Parmagi koy" : "Olculuyor...", Font_7x10, White);
+	      }
+	      else
+	      {
+	        n = snprintf(msg, sizeof(msg), "%u", (unsigned)bpm);
+	        ssd1306_WriteString(msg, Font_16x26, White);
+	        ssd1306_SetCursor(56, 30);
+	        ssd1306_WriteString("BPM", Font_11x18, White);
+	      }
+	      ssd1306_UpdateScreen();
 	    }
     /* USER CODE END WHILE */
 
