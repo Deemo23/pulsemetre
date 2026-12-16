@@ -54,6 +54,8 @@ UART_HandleTypeDef huart2;
 
 /* USER CODE BEGIN PV */
 
+volatile uint8_t max_int_geldi = 0;   // kesme bayrağı
+
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -87,14 +89,18 @@ static void max_baslat(void)
 {
   max_yaz(0x09, 0x40);   // reset düğmesi (bit 6)
   HAL_Delay(10);         // resetin bitmesini bekle
-  max_yaz(0x08, 0x1F);   // FIFO: ortalama yok, baştan yazma açık
+  max_yaz(0x08, 0x0F);   // FIFO: ortalama yok, rollover KAPALI, A_FULL = 17
   max_yaz(0x0A, 0x27);   // 4096 nA | 100 Hz | 411 us (18 bit)
   max_yaz(0x0C, 0x24);   // kırmızı LED ~7,2 mA
   max_yaz(0x0D, 0x24);   // IR LED ~7,2 mA
   max_yaz(0x04, 0x00);   // FIFO yazma işaretçisi
   max_yaz(0x05, 0x00);   // taşma sayacı
   max_yaz(0x06, 0x00);   // FIFO okuma işaretçisi
+  max_yaz(0x02, 0x80);   // kesme: sadece A_FULL (FIFO'da 17 örnek)
+  max_yaz(0x03, 0x00);   // sıcaklık kesmesi kapalı
   max_yaz(0x09, 0x03);   // MODE = 011: SpO2, ölçüm başlar
+  max_oku(0x00);         // bekleyen kesmeleri temizle
+  max_oku(0x01);
 }
 
 static void i2c_kurtar(void)
@@ -223,6 +229,8 @@ int main(void)
   ssd1306_UpdateScreen();
   //uint32_t sayac = 0;
 
+  uint32_t son_okuma = HAL_GetTick();   // son FIFO okumasının zamanı (ms)
+
   /* USER CODE END 2 */
 
   /* Initialize leds */
@@ -252,15 +260,31 @@ int main(void)
 	//    HAL_UART_Transmit(&huart2, (uint8_t *)"merhaba\r\n", 9, 100);
 
 	    // --- Adım 19, 2. parça: FIFO'yu oku, UART'tan gönder ---
-	    i2c_hata = 0;                            // yeni tur: bayrağı sıfırla
+
+
+	    // --- Adım 20: sensör haber verince oku (200 ms yedek) ---
+	    uint8_t zaman_asimi = (HAL_GetTick() - son_okuma) > 200;
+	    uint8_t pin_asagi = (HAL_GPIO_ReadPin(MAX_INT_GPIO_Port, MAX_INT_Pin) == GPIO_PIN_RESET);
+	    if (max_int_geldi == 0 && !pin_asagi && !zaman_asimi)
+	    {
+	      continue;                              // veri yok: I2C'ye dokunma
+	    }
+
+	    max_int_geldi = 0;
+	    son_okuma = HAL_GetTick();
+
+	    i2c_hata = 0;
+	    max_oku(0x00);                           // önce kesmeyi temizle
+	    max_oku(0x01);
 	    uint8_t wr  = max_oku(0x04);
 	    uint8_t ovf = max_oku(0x05);
 	    uint8_t rd  = max_oku(0x06);
 
-	    if (i2c_hata)                            // üçünden herhangi biri başarısızsa
+	    if (i2c_hata)
 	    {
 	      HAL_UART_Transmit(&huart2, (uint8_t*)"I2C HATA\r\n", 10, 100);
 	      i2c_kurtar();
+	      max_int_geldi = 1;                     // hemen tekrar dene
 	      continue;
 	    }
 
@@ -269,15 +293,19 @@ int main(void)
 	    {
 	      n = snprintf(msg, sizeof(msg), "TASMA %d\r\n", ovf);
 	      HAL_UART_Transmit(&huart2, (uint8_t*)msg, n, 100);
-	      adet = 32;                             // 32 örneğin hepsini oku
+	      adet = 32;
 	    }
+
 
 
 	    for (uint8_t k = 0; k < adet; k++)
 	    {
 	      uint8_t b[6];                          // 3 bayt kırmızı + 3 bayt IR
 	      if (HAL_I2C_Mem_Read(&hi2c1, MAX_ADR, 0x07, I2C_MEMADD_SIZE_8BIT, b, 6, 100) != HAL_OK)
-	        break;                               // okunamadıysa bozuk veri gönderme
+	      {
+	        i2c_hata = 1;                        // kuyruk boşalmadı: sessiz kalma
+	        break;
+	      }
 
 	      uint32_t kirmizi = (((uint32_t)b[0] << 16) | ((uint32_t)b[1] << 8) | b[2]) & 0x3FFFF;
 	      uint32_t ir      = (((uint32_t)b[3] << 16) | ((uint32_t)b[4] << 8) | b[5]) & 0x3FFFF;
@@ -286,6 +314,12 @@ int main(void)
 	      HAL_UART_Transmit(&huart2, (uint8_t*)msg, n, 100);
 	    }
 
+	    if (i2c_hata)
+	    {
+	      HAL_UART_Transmit(&huart2, (uint8_t*)"I2C HATA (FIFO)\r\n", 17, 100);
+	      i2c_kurtar();
+	      max_int_geldi = 1;                     // kalan örnekleri hemen oku
+	    }
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
@@ -432,6 +466,7 @@ static void MX_USART2_UART_Init(void)
   */
 static void MX_GPIO_Init(void)
 {
+  GPIO_InitTypeDef GPIO_InitStruct = {0};
   /* USER CODE BEGIN MX_GPIO_Init_1 */
 
   /* USER CODE END MX_GPIO_Init_1 */
@@ -442,12 +477,30 @@ static void MX_GPIO_Init(void)
   __HAL_RCC_GPIOA_CLK_ENABLE();
   __HAL_RCC_GPIOB_CLK_ENABLE();
 
+  /*Configure GPIO pin : MAX_INT_Pin */
+  GPIO_InitStruct.Pin = MAX_INT_Pin;
+  GPIO_InitStruct.Mode = GPIO_MODE_IT_FALLING;
+  GPIO_InitStruct.Pull = GPIO_PULLUP;
+  HAL_GPIO_Init(MAX_INT_GPIO_Port, &GPIO_InitStruct);
+
+  /* EXTI interrupt init*/
+  HAL_NVIC_SetPriority(MAX_INT_EXTI_IRQn, 0, 0);
+  HAL_NVIC_EnableIRQ(MAX_INT_EXTI_IRQn);
+
   /* USER CODE BEGIN MX_GPIO_Init_2 */
 
   /* USER CODE END MX_GPIO_Init_2 */
 }
 
 /* USER CODE BEGIN 4 */
+
+void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
+{
+  if (GPIO_Pin == MAX_INT_Pin)
+  {
+    max_int_geldi = 1;   // sadece bayrak; okuma ana döngüde
+  }
+}
 
 /* USER CODE END 4 */
 
