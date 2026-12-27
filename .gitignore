@@ -4,3 +4,10 @@ Release/
 
 # Bilgisayara özel hata ayıklama ayarları
 *.launch
+
+# KiCad: yedekler, yerel geçmiş ve kişisel ekran ayarları
+*-backups/
+.history/
+*.lck
+*.kicad_prl
+fp-info-cache
