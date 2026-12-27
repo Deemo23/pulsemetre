@@ -15,7 +15,10 @@ I'm a 3rd-year EE student learning embedded systems from scratch with this proje
 
 My goal is to understand every part well enough to explain it.
 
-<!-- TODO: Add a photo or GIF of the working device here -->
+<p align="center">
+<img src="docs/images/oled-demo.gif" width="320"><br>
+<sub>The working device: measurement starts and the heart rate appears on the OLED (<a href="docs/images/oled-demo.mp4">sharper MP4 version</a>)</sub>
+</p>
 
 ---
 
